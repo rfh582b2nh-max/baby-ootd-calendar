@@ -1036,7 +1036,7 @@ async function exportCard(id){
 
   x.fillStyle = '#DCD6CB';
   x.font = '400 150px "Cormorant Garamond", Georgia, serif';
-  x.fillText('“', 92, 330);
+  x.fillText('“', 92, 500);
 
   const word = e.word || '';
   let fs = 136;
@@ -1046,13 +1046,13 @@ async function exportCard(id){
     x.font = '300 ' + fs + 'px "Noto Serif KR", "Pretendard Variable", serif';
   }
   x.fillStyle = '#1C1917';
-  x.fillText(word, 100, 430);
+  x.fillText(word, 100, 630);
 
   if(e.memo){
     x.fillStyle = '#78716C';
     x.font = '400 30px "Pretendard Variable", Pretendard, sans-serif';
-    const lines = wrapLines(x, e.memo, 860).slice(0, 6);
-    lines.forEach((ln, i) => x.fillText(ln, 100, 530 + i * 50));
+    const lines = wrapLines(x, e.memo, 860).slice(0, 5);
+    lines.forEach((ln, i) => x.fillText(ln, 100, 750 + i * 50));
   }
 
   // 아래쪽 얇은 웨이브폼
@@ -1077,7 +1077,7 @@ async function exportCard(id){
   x.textAlign = 'right';
   x.fillStyle = '#A8A29E';
   x.font = '500 18px "DM Sans", "Pretendard Variable", sans-serif';
-  tracked(x, 'OOTD', W - 150, 1250, 4);
+  tracked(x, 'OOTD', W - 148, 1250, 2);
   x.textAlign = 'left';
 
   try{
