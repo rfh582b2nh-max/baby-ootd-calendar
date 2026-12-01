@@ -824,6 +824,7 @@ async function startRec(){
       const an = REC.ac.createAnalyser();
       an.fftSize = 64; an.smoothingTimeConstant = .72;
       src.connect(an); REC.an = an;
+      REC.ac.resume && REC.ac.resume();
       drawLevels();
     }catch(e){ REC.an = null; }
 
