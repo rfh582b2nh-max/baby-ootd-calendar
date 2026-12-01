@@ -886,8 +886,29 @@ function releaseCapture(){
   }
 }
 
+/* ----- Blob이 실제로 재생되는지 짧게 확인 (안 되면 WAV로 바꿉니다) ----- */
+function probeAudio(blob){
+  return new Promise(done => {
+    let settled = false;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('audio');
+    const finish = ok => {
+      if(settled) return; settled = true;
+      clearTimeout(t);
+      try{ a.removeAttribute('src'); a.load(); }catch(e){}
+      setTimeout(() => { try{ URL.revokeObjectURL(url); }catch(e){} }, 1000);
+      done(ok);
+    };
+    const t = setTimeout(() => finish(null), 1200);   // 판단 보류는 그대로 둡니다
+    a.preload = 'metadata';
+    a.onloadedmetadata = () => finish(true);
+    a.onerror = () => finish(false);
+    try{ a.src = url; a.load(); }catch(e){ finish(null); }
+  });
+}
+
 /* ----- 녹음 마무리: Blob 만들고 나서 트랙 정지 → 저장·재생 ----- */
-function finalize(){
+async function finalize(){
   const sid = REC.sid;
   if(REC.doneSid === sid) return;
   REC.doneSid = sid;
@@ -914,6 +935,16 @@ function finalize(){
 
   releaseCapture();                    // 이제 마이크를 놓습니다
   REC.mr = null;
+
+  // 3) MediaRecorder 결과가 재생되지 않으면(웹뷰) PCM을 WAV로
+  if(blob && !usedWav && REC.pcmLen){
+    const playable = await probeAudio(blob);
+    if(REC.doneSid !== sid || REC.sid !== sid) return;    // 그새 새 녹음이 시작됨
+    if(playable === false){
+      const w = buildWav();
+      if(w && w.size > 44){ blob = w; usedWav = true; }
+    }
+  }
 
   if(!blob || !blob.size){
     REC.state = 'idle'; REC.blob = null; REC.pcm = []; REC.pcmLen = 0;
@@ -943,6 +974,11 @@ function finalize(){
   try{ pa.src = REC.url; pa.load(); }catch(e){}
   setRecUI();
   if(usedWav) console.info('[rec] MediaRecorder가 빈 데이터를 주어 WAV로 저장했습니다', ms + 'ms');
+}
+
+function finishSafe(){
+  const p = finalize();
+  if(p && p.catch) p.catch(e => console.warn('[rec] 마무리 오류', e));
 }
 
 function recError(err){
@@ -997,8 +1033,8 @@ async function startRec(){
     const mime = micMime();
     const mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
     mr.ondataavailable = e => { if(e.data && e.data.size) REC.chunks.push(e.data); };
-    mr.onstop = () => finalize();
-    mr.onerror = ev => { REC.mrErr = ev; finalize(); };
+    mr.onstop = () => finishSafe();
+    mr.onerror = ev => { REC.mrErr = ev; finishSafe(); };
     mr.start();                             // timeslice 없이 (아이폰 빈 조각 방지)
     REC.mr = mr;
     REC.mime = mr.mimeType || mime || 'audio/mp4';
@@ -1042,9 +1078,9 @@ function stopRec(){
       }
     }catch(e){ asked = false; }
   }
-  if(!asked){ finalize(); return; }            // MediaRecorder가 없으면 PCM으로 바로 마무리
+  if(!asked){ finishSafe(); return; }          // MediaRecorder가 없으면 PCM으로 바로 마무리
   clearTimeout(REC.timer);
-  REC.timer = setTimeout(() => finalize(), 1500);   // onstop이 오지 않는 웹뷰 대비
+  REC.timer = setTimeout(() => finishSafe(), 1500);   // onstop이 오지 않는 웹뷰 대비
 }
 
 function resetRec(){
