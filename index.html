@@ -734,16 +734,24 @@ function simpleCutout(ctx, w, h){
 }
 
 /* =========================================================
-   6. 목소리 녹음 (MediaRecorder)
+   6. 목소리 녹음 (MediaRecorder + PCM/WAV 안전장치)
+   ---------------------------------------------------------
+   아이폰 Safari·인앱 웹뷰(WKWebView)에서 MediaRecorder가 0바이트
+   빈 Blob을 돌려주는 경우가 있어, 녹음하는 동안 입력 PCM도 함께
+   버퍼링해 두었다가 그럴 때 16-bit WAV로 만들어 저장합니다.
+   WAV는 iOS Safari와 인앱 웹뷰 모두에서 재생·저장이 됩니다.
    ========================================================= */
-const REC = { state: 'idle', mr: null, stream: null, chunks: [], mime: '', t0: 0, tick: null, raf: null, ac: null, an: null, blob: null, ms: 0, url: '' };
-const MIC_MIMES = ['audio/mp4', 'audio/mp4;codecs=mp4a.40.2', 'audio/webm;codecs=opus', 'audio/webm'];
+const REC = { state:'idle', mr:null, stream:null, chunks:[], mime:'', t0:0, tick:null, raf:null,
+              ac:null, an:null, proc:null, blob:null, ms:0, url:'', pcm:[], pcmLen:0, rate:48000,
+              capturing:false, sid:0, doneSid:-1, timer:null, usedWav:false, denied:false, mrErr:null };
+const PCM_MAX_SEC = 300;   // 최대 5분까지 PCM을 들고 있습니다
+const MIC_MIMES = ['audio/mp4', 'audio/mp4;codecs=mp4a.40.2', 'audio/aac', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
 
 function micMime(){
   const M = window.MediaRecorder;
   if(!M) return '';
   for(const t of MIC_MIMES){
-    try{ if(M.isTypeSupported && M.isTypeSupported(t)) return t; }catch(e){}
+    try{ if(!M.isTypeSupported || M.isTypeSupported(t)) return t; }catch(e){}
   }
   return '';
 }
@@ -800,82 +808,264 @@ function idleLevels(){
     b.style.height = (3 + v * 9).toFixed(1) + 'px';
   });
 }
-async function startRec(){
-  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder){
-    return toast('이 브라우저에서는 녹음을 할 수 없어요');
-  }
+
+/* ----- 입력 PCM 버퍼링 (WAV 폴백용) ----- */
+function pcmStart(stream){
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if(!AC) return false;
   try{
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ac = new AC();
+    REC.ac = ac;
+    if(ac.resume){ try{ const p = ac.resume(); if(p && p.catch) p.catch(() => {}); }catch(e){} }
+    const src = ac.createMediaStreamSource(stream);
+    const an = ac.createAnalyser();
+    an.fftSize = 64; an.smoothingTimeConstant = .72;
+    src.connect(an);
+    REC.an = an;
+    REC.rate = ac.sampleRate || 48000;
+    REC.pcm = []; REC.pcmLen = 0;
+    const cap = Math.floor(REC.rate * PCM_MAX_SEC);
+    if(ac.createScriptProcessor){
+      try{
+        const proc = ac.createScriptProcessor(4096, 1, 1);
+        proc.onaudioprocess = e => {
+          if(!REC.capturing || REC.pcmLen >= cap) return;
+          const inp = e.inputBuffer.getChannelData(0);
+          const n = Math.min(cap - REC.pcmLen, inp.length);
+          if(n > 0){ REC.pcm.push(new Float32Array(inp.subarray(0, n))); REC.pcmLen += n; }
+        };
+        const mute = ac.createGain();
+        mute.gain.value = 0;                 // 스피커로는 소리를 내지 않습니다
+        src.connect(proc); proc.connect(mute); mute.connect(ac.destination);
+        REC.proc = proc;
+      }catch(e){ REC.proc = null; }
+    }
+    drawLevels();
+    return !!REC.proc;
+  }catch(e){
+    REC.ac = null; REC.an = null; REC.proc = null;
+    return false;
+  }
+}
+
+/* ----- PCM → 16-bit mono WAV ----- */
+function buildWav(){
+  const len = REC.pcmLen, rate = REC.rate;
+  if(!len || !rate) return null;
+  try{
+    const buf = new ArrayBuffer(44 + len * 2);
+    const v = new DataView(buf);
+    const tag = (off, s) => { for(let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+    tag(0, 'RIFF'); v.setUint32(4, 36 + len * 2, true); tag(8, 'WAVE');
+    tag(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    tag(36, 'data'); v.setUint32(40, len * 2, true);
+    let o = 44;
+    for(const c of REC.pcm){
+      for(let i = 0; i < c.length; i++){
+        let s = c[i];
+        if(s > 1) s = 1; else if(s < -1) s = -1;
+        v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        o += 2;
+      }
+    }
+    return new Blob([buf], { type: 'audio/wav' });
+  }catch(e){ return null; }
+}
+
+/* ----- 마이크·오디오 그래프 정리 (Blob을 만든 뒤에 부릅니다) ----- */
+function releaseCapture(){
+  REC.capturing = false;
+  if(REC.proc){ try{ REC.proc.onaudioprocess = null; REC.proc.disconnect(); }catch(e){} REC.proc = null; }
+  if(REC.an){ try{ REC.an.disconnect(); }catch(e){} REC.an = null; }
+  cancelAnimationFrame(REC.raf); REC.raf = null;
+  if(REC.ac){ const ac = REC.ac; REC.ac = null; try{ ac.close(); }catch(e){} }
+  if(REC.stream){
+    const st = REC.stream; REC.stream = null;
+    try{ st.getTracks().forEach(t => t.stop()); }catch(e){}
+  }
+}
+
+/* ----- 녹음 마무리: Blob 만들고 나서 트랙 정지 → 저장·재생 ----- */
+function finalize(){
+  const sid = REC.sid;
+  if(REC.doneSid === sid) return;
+  REC.doneSid = sid;
+  clearTimeout(REC.timer); REC.timer = null;
+  clearInterval(REC.tick); REC.tick = null;
+
+  const ms = REC.ms || (REC.t0 ? Date.now() - REC.t0 : 0);
+  REC.ms = ms;
+
+  // 1) MediaRecorder가 준 조각으로 Blob
+  let blob = null;
+  if(REC.chunks && REC.chunks.length){
+    try{
+      const b = new Blob(REC.chunks, { type: REC.mime || 'audio/mp4' });
+      if(b.size > 0) blob = b;
+    }catch(e){}
+  }
+  // 2) 비었으면 PCM을 16-bit WAV로 (아이폰 안전장치)
+  let usedWav = false;
+  if(!blob || (blob.size < 512 && ms > 800)){   // 0바이트, 또는 껍데기만 온 경우
+    const w = buildWav();
+    if(w && w.size > 44){ blob = w; usedWav = true; }
+  }
+
+  releaseCapture();                    // 이제 마이크를 놓습니다
+  REC.mr = null;
+
+  if(!blob || !blob.size){
+    REC.state = 'idle'; REC.blob = null; REC.pcm = []; REC.pcmLen = 0;
+    setRecUI();
+    if(REC.denied) toast('마이크 사용이 허용되지 않았어요. 아이폰 설정 > Safari > 마이크를 켜 주세요');
+    else if(ms > 0 && ms < 300) toast('녹음이 너무 짧았어요. 1초쯤 말해 볼까요?');
+    else toast('소리가 담기지 않았어요. 마이크를 가리지 않았는지 확인해 주세요');
+    return;
+  }
+  if(ms < 300){
+    REC.state = 'idle'; REC.blob = null; REC.pcm = []; REC.pcmLen = 0;
+    setRecUI();
+    toast('녹음이 너무 짧았어요. 1초쯤 말해 볼까요?');
+    return;
+  }
+
+  REC.blob = blob;
+  REC.mime = blob.type || (usedWav ? 'audio/wav' : REC.mime || 'audio/mp4');
+  REC.usedWav = usedWav;
+  REC.pcm = []; REC.pcmLen = 0;
+  if(REC.url){ try{ URL.revokeObjectURL(REC.url); }catch(e){} }
+  REC.url = URL.createObjectURL(blob);
+  REC.state = 'done';
+  $('#recTime').textContent = fmtDur(ms);
+  $('#previewWave').innerHTML = waveBars('clip' + ms + REC.mime, 46);
+  const pa = $('#prevAudio');
+  try{ pa.src = REC.url; pa.load(); }catch(e){}
+  setRecUI();
+  if(usedWav) console.info('[rec] MediaRecorder가 빈 데이터를 주어 WAV로 저장했습니다', ms + 'ms');
+}
+
+function recError(err){
+  const n = String((err && (err.name || err.code)) || '');
+  console.warn('[rec]', err);
+  REC.state = 'idle';
+  setRecUI();
+  if(/NotAllowed|Security|Permission|Denied/i.test(n)){
+    REC.denied = true;
+    toast('마이크 사용이 허용되지 않았어요. 아이폰 설정 > Safari > 마이크를 켜 주세요');
+  }else if(/NotFound|DevicesNotFound|Overconstrained/i.test(n)){
+    toast('마이크를 찾지 못했어요. 기기 마이크를 확인해 주세요');
+  }else if(/NotReadable|Abort|TrackStart/i.test(n)){
+    toast('마이크를 다른 앱이 쓰고 있어요. 잠시 뒤 다시 해 볼까요');
+  }else{
+    toast('마이크를 열지 못했어요. 다시 시도해 주세요');
+  }
+}
+
+async function startRec(){
+  if(REC.state === 'rec' || REC.state === 'stopping') return;
+  const md = navigator.mediaDevices;
+  if(!md || !md.getUserMedia){
+    return toast('이 브라우저에서는 녹음을 할 수 없어요. Safari나 크롬에서 열어 주세요');
+  }
+  resetRec();
+
+  let stream = null;
+  try{
+    stream = await md.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  }catch(err1){
+    try{ stream = await md.getUserMedia({ audio: true }); }
+    catch(err2){ return recError(err2 || err1); }
+  }
+  if(!stream) return recError(null);
+  const tracks = stream.getAudioTracks ? stream.getAudioTracks() : (stream.getTracks ? stream.getTracks() : []);
+  if(!tracks.length){
+    try{ stream.getTracks().forEach(t => t.stop()); }catch(e){}
+    return recError({ name: 'NotFoundError' });
+  }
+
+  REC.sid++;
+  REC.stream = stream;
+  REC.chunks = []; REC.blob = null; REC.ms = 0;
+  REC.usedWav = false; REC.denied = false; REC.mrErr = null;
+  REC.pcm = []; REC.pcmLen = 0;
+  REC.state = 'rec'; REC.t0 = Date.now(); REC.capturing = true;
+
+  const hasPcm = pcmStart(stream);          // WAV 폴백용 PCM + 레벨 미터
+  REC.mr = null; REC.mime = 'audio/wav';
+  try{
     const mime = micMime();
     const mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-    REC.stream = stream; REC.mr = mr; REC.chunks = [];
-    REC.mime = mr.mimeType || mime || 'audio/webm';
-    REC.blob = null; REC.ms = 0;
-    if(REC.url){ URL.revokeObjectURL(REC.url); REC.url = ''; }
-    const pa = $('#prevAudio'); pa.pause(); pa.removeAttribute('src'); pa.load();
-    $('#ppBtn').classList.remove('playing');
-
     mr.ondataavailable = e => { if(e.data && e.data.size) REC.chunks.push(e.data); };
-    mr.onstop = finishRec;
-
-    try{
-      REC.ac = new (window.AudioContext || window.webkitAudioContext)();
-      const src = REC.ac.createMediaStreamSource(stream);
-      const an = REC.ac.createAnalyser();
-      an.fftSize = 64; an.smoothingTimeConstant = .72;
-      src.connect(an); REC.an = an;
-      REC.ac.resume && REC.ac.resume();
-      drawLevels();
-    }catch(e){ REC.an = null; }
-
-    mr.start(120);
-    REC.state = 'rec'; REC.t0 = Date.now();
-    setRecUI();
-    clearInterval(REC.tick);
-    REC.tick = setInterval(() => {
-      $('#recTime').textContent = fmtDur(Date.now() - REC.t0);
-    }, 120);
-  }catch(err){
-    console.warn(err);
-    toast(err && err.name === 'NotAllowedError' ? '마이크 사용을 허용해 주세요' : '마이크를 열지 못했어요');
+    mr.onstop = () => finalize();
+    mr.onerror = ev => { REC.mrErr = ev; finalize(); };
+    mr.start();                             // timeslice 없이 (아이폰 빈 조각 방지)
+    REC.mr = mr;
+    REC.mime = mr.mimeType || mime || 'audio/mp4';
+  }catch(e){
+    REC.mr = null; REC.mime = 'audio/wav';
+    console.warn('[rec] MediaRecorder를 쓸 수 없어 PCM(WAV)로 녹음합니다', e);
   }
-}
-function stopRec(){
-  if(!REC.mr || REC.state !== 'rec') return;
-  REC.ms = Date.now() - REC.t0;
-  try{ REC.mr.stop(); }catch(e){}
-}
-function finishRec(){
-  REC.state = 'done';
-  clearInterval(REC.tick);
-  if(REC.stream){ REC.stream.getTracks().forEach(t => t.stop()); REC.stream = null; }
-  cancelAnimationFrame(REC.raf);
-  if(REC.ac){ try{ REC.ac.close(); }catch(e){} REC.ac = null; }
-  REC.an = null;
-
-  REC.blob = new Blob(REC.chunks, { type: REC.mime });
-  REC.url = URL.createObjectURL(REC.blob);
-  $('#recTime').textContent = fmtDur(REC.ms);
-  $('#previewWave').innerHTML = waveBars('clip' + REC.ms + REC.mime, 46);
-  setRecUI();
-  if(!REC.blob.size){
+  if(!REC.mr && !hasPcm){
+    releaseCapture();
     REC.state = 'idle'; setRecUI();
-    toast('녹음이 비어 있어요. 다시 해 볼까요?');
+    return toast('이 브라우저에서는 녹음을 할 수 없어요. Safari나 크롬에서 열어 주세요');
   }
-}
-function resetRec(){
-  if(REC.mr && REC.state === 'rec'){ try{ REC.mr.stop(); }catch(e){} }
-  if(REC.stream){ REC.stream.getTracks().forEach(t => t.stop()); REC.stream = null; }
+
+  setRecUI();
   clearInterval(REC.tick);
-  cancelAnimationFrame(REC.raf);
-  if(REC.ac){ try{ REC.ac.close(); }catch(e){} REC.ac = null; }
-  if(REC.url){ URL.revokeObjectURL(REC.url); REC.url = ''; }
-  const pa = $('#prevAudio'); pa.pause(); pa.removeAttribute('src'); pa.load();
+  REC.tick = setInterval(() => {
+    const el = Date.now() - REC.t0;
+    $('#recTime').textContent = fmtDur(el);
+    if(REC.ac && REC.ac.state === 'suspended'){   // 아이폰에서 잠든 오디오 컨텍스트 깨우기
+      try{ const p = REC.ac.resume(); if(p && p.catch) p.catch(() => {}); }catch(e){}
+    }
+    if(el > PCM_MAX_SEC * 1000) stopRec();
+  }, 120);
+}
+
+function stopRec(){
+  if(REC.state !== 'rec') return;
+  REC.ms = Date.now() - REC.t0;
+  REC.state = 'stopping';
+  clearInterval(REC.tick); REC.tick = null;
+  $('#recState').textContent = '마무리 중';
+
+  let asked = false;
+  const mr = REC.mr;
+  if(mr){
+    try{
+      if(mr.state === 'recording' || mr.state === 'paused'){
+        try{ mr.requestData(); }catch(e){}
+        mr.stop();
+        asked = true;
+      }
+    }catch(e){ asked = false; }
+  }
+  if(!asked){ finalize(); return; }            // MediaRecorder가 없으면 PCM으로 바로 마무리
+  clearTimeout(REC.timer);
+  REC.timer = setTimeout(() => finalize(), 1500);   // onstop이 오지 않는 웹뷰 대비
+}
+
+function resetRec(){
+  if(REC.state === 'rec' || REC.state === 'stopping'){
+    REC.doneSid = REC.sid;                     // 진행 중이던 마무리는 버립니다
+    try{ if(REC.mr && REC.mr.state === 'recording') REC.mr.stop(); }catch(e){}
+  }
+  clearTimeout(REC.timer); REC.timer = null;
+  clearInterval(REC.tick); REC.tick = null;
+  releaseCapture();
+  REC.mr = null;
+  if(REC.url){ try{ URL.revokeObjectURL(REC.url); }catch(e){} REC.url = ''; }
+  const pa = $('#prevAudio');
+  try{ pa.pause(); pa.removeAttribute('src'); pa.load(); }catch(e){}
   $('#ppBtn').classList.remove('playing');
-  REC.state = 'idle'; REC.blob = null; REC.ms = 0; REC.an = null; REC.chunks = [];
+  REC.state = 'idle'; REC.blob = null; REC.ms = 0; REC.chunks = [];
+  REC.pcm = []; REC.pcmLen = 0; REC.usedWav = false; REC.denied = false; REC.mrErr = null;
   $('#previewWave').innerHTML = '';
   setRecUI();
 }
+
 function waveBars(seed, n){
   let s = 0;
   for(let i = 0; i < String(seed).length; i++) s = (s * 31 + String(seed).charCodeAt(i)) % 99991;
@@ -967,7 +1157,8 @@ async function togglePlay(id, btn){
 async function downloadClip(id, word, date){
   const rec = await idbGet('clips', id).catch(() => null);
   if(!rec || !rec.blob) return toast('목소리를 찾지 못했어요');
-  const ext = /mp4/.test(rec.mime || '') ? 'm4a' : (/ogg/.test(rec.mime || '') ? 'ogg' : 'webm');
+  const m = rec.mime || '';
+  const ext = /wav/.test(m) ? 'wav' : (/mp4|m4a|aac/.test(m) ? 'm4a' : (/ogg/.test(m) ? 'ogg' : 'webm'));
   const name = '첫말_' + String(word || '기록').replace(/[\\/:*?"<>|]/g, '') + '_' + date + '.' + ext;
   const url = URL.createObjectURL(rec.blob);
   const a = document.createElement('a');
@@ -1090,6 +1281,7 @@ async function exportCard(id){
 }
 
 async function saveWord(){
+  if(REC.state === 'rec' || REC.state === 'stopping'){ toast('녹음을 먼저 정지해 주세요'); return; }
   const word = $('#wWord').value.trim();
   if(!word){ toast('아기가 한 말을 적어 주세요'); $('#wWord').focus(); return; }
   const id = 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
@@ -1322,6 +1514,7 @@ function wire(){
   // 녹음
   $('#recBtn').onclick = () => {
     if(REC.state === 'rec') stopRec();
+    else if(REC.state === 'stopping') return;
     else if(REC.state === 'done'){ resetRec(); startRec(); }
     else startRec();
   };
